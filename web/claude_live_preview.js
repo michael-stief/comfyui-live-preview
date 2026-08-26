@@ -7,14 +7,24 @@ function wsUrl() {
     return `${proto}//${location.host}${WS_PATH}`;
 }
 
+function formatDuration(ms) {
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
 class ClaudeLivePreviewConnection {
     constructor() {
         this.img = null;
         this.hasFrame = false;
         this.statusText = "connecting…";
+        this.progressFrac = null;
         this.listeners = new Set();
         this._pendingMeta = null;
         this._objUrl = null;
+        this._etaKey = null;
+        this._etaStartTime = 0;
+        this._etaStartValue = 0;
         this._connect();
     }
 
@@ -46,12 +56,31 @@ class ClaudeLivePreviewConnection {
                 }
                 if (meta.type === "idle") {
                     this.statusText = "idle";
+                    this.progressFrac = null;
+                    this._etaKey = null;
                     this._notify();
                 } else if (meta.type === "finished") {
                     this.statusText = "finished";
+                    this.progressFrac = null;
+                    this._etaKey = null;
                     this._notify();
                 } else if (meta.type === "progress") {
-                    this.statusText = `node ${meta.node_id} — step ${meta.value}/${meta.max}`;
+                    const key = `${meta.node_id}:${meta.max}`;
+                    const now = Date.now();
+                    let etaText = "";
+                    if (key !== this._etaKey) {
+                        this._etaKey = key;
+                        this._etaStartTime = now;
+                        this._etaStartValue = meta.value;
+                    } else {
+                        const doneSteps = meta.value - this._etaStartValue;
+                        if (doneSteps > 0 && meta.value < meta.max) {
+                            const perStep = (now - this._etaStartTime) / doneSteps;
+                            etaText = ` — ETA ~${formatDuration(perStep * (meta.max - meta.value))}`;
+                        }
+                    }
+                    this.progressFrac = meta.max > 0 ? meta.value / meta.max : null;
+                    this.statusText = `node ${meta.node_id} — step ${meta.value}/${meta.max}${etaText}`;
                     if (meta.has_image) {
                         this._pendingMeta = meta;
                     } else {
@@ -146,15 +175,12 @@ app.registerExtension({
                 name: "claude_live_preview",
                 draw: (ctx, node, widgetWidth, widgetY) => {
                     const margin = 8;
-                    const headerH = 16;
+                    const headerH = 24;
                     const w = widgetWidth - margin * 2;
                     const availH = Math.max(0, node.size[1] - widgetY - margin - headerH);
                     if (w <= 0 || availH <= 0) {
                         return;
                     }
-
-                    ctx.fillStyle = "#111";
-                    ctx.fillRect(margin, widgetY, w, availH);
 
                     if (conn.hasFrame && conn.img && conn.img.width) {
                         const imgAspect = conn.img.width / conn.img.height;
@@ -171,6 +197,8 @@ app.registerExtension({
                         const dy = widgetY + (availH - dh) / 2;
                         ctx.drawImage(conn.img, dx, dy, dw, dh);
                     } else {
+                        ctx.fillStyle = "#111";
+                        ctx.fillRect(margin, widgetY, w, availH);
                         ctx.fillStyle = "#666";
                         ctx.font = "12px sans-serif";
                         ctx.textAlign = "center";
@@ -182,11 +210,18 @@ app.registerExtension({
                     ctx.font = "11px sans-serif";
                     ctx.textAlign = "left";
                     const label = conn.statusText || "";
+                    const textY = widgetY + availH + 13;
                     ctx.fillText(
-                        label.length > 42 ? label.slice(0, 42) + "…" : label,
+                        label.length > 56 ? label.slice(0, 56) + "…" : label,
                         margin,
-                        widgetY + availH + headerH - 4
+                        textY
                     );
+
+                    if (conn.progressFrac != null) {
+                        const frac = Math.max(0, Math.min(1, conn.progressFrac));
+                        ctx.fillStyle = "#ddd";
+                        ctx.fillRect(margin, textY + 5, w * frac, 2);
+                    }
                 },
             };
 
