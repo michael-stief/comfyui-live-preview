@@ -190,7 +190,7 @@ app.registerExtension({
                 },
             };
 
-            widget.computeSize = (nodeWidth) => [nodeWidth, Math.max(160, this.size[1] - 60)];
+            widget.computeSize = (nodeWidth) => [nodeWidth, 160];
 
             this.addCustomWidget(widget);
 
