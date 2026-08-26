@@ -1,0 +1,186 @@
+"""
+claude-live-preview
+
+A ComfyUI extension that broadcasts live step-by-step generation previews to
+any number of connected WebSocket clients, regardless of which client_id (if
+any) submitted the job and regardless of which sampler node is running.
+
+It hooks comfy_execution.progress's ProgressHandler registry (the same
+extension point ComfyUI's own CLI progress bar and WebUI handler use), so it
+sees every step of every job in-process -- no separate relay, no dependency
+on the per-client_id WebSocket routing that ComfyUI's built-in /ws uses.
+
+Exposes ws://<host>/claude_preview/ws as a pure broadcast channel: every
+connected socket gets every message, in connection order they arrive, no
+per-client filtering.
+
+Wire format (all messages are UTF-8 JSON text frames, except image frames
+which are a JSON text frame immediately followed by one binary frame holding
+the raw image bytes described by that JSON's "mime" field):
+
+  {"type": "progress", "node_id": ..., "value": ..., "max": ...,
+   "state": "running", "prompt_id": ..., "ts": ..., "has_image": true,
+   "mime": "image/jpeg"}          -> followed by one binary frame (the image)
+
+  {"type": "progress", ..., "has_image": false}   -> no binary frame follows
+
+  {"type": "finished", "node_id": ..., "prompt_id": ..., "ts": ...}
+
+  {"type": "idle"}                -> sent to a newly-connected client when
+                                      nothing has happened yet this server run
+"""
+
+import asyncio
+import io
+import json
+import logging
+import time
+
+import aiohttp
+from aiohttp import web
+
+from server import PromptServer
+from comfy_execution.progress import ProgressHandler, add_progress_handler
+
+_preview_sockets = set()
+_latest_status = {"type": "idle"}
+
+
+def _get_loop():
+    instance = PromptServer.instance
+    return getattr(instance, "loop", None) if instance is not None else None
+
+
+async def _broadcast(meta_json, img_bytes):
+    dead = []
+    for ws in list(_preview_sockets):
+        try:
+            await ws.send_str(meta_json)
+            if img_bytes is not None:
+                await ws.send_bytes(img_bytes)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _preview_sockets.discard(ws)
+
+
+def _schedule_broadcast(meta, img_bytes):
+    global _latest_status
+    _latest_status = meta
+    loop = _get_loop()
+    if loop is None:
+        return
+    meta_json = json.dumps(meta)
+    try:
+        asyncio.run_coroutine_threadsafe(_broadcast(meta_json, img_bytes), loop)
+    except Exception:
+        logging.exception("[claude-live-preview] failed to schedule broadcast")
+
+
+def _state_name(state):
+    try:
+        inner = state.get("state") if isinstance(state, dict) else None
+        if inner is not None:
+            return getattr(inner, "value", str(inner))
+    except Exception:
+        pass
+    return str(state)
+
+
+class ClaudeLivePreviewHandler(ProgressHandler):
+    def __init__(self):
+        super().__init__("claude_live_preview")
+
+    def update_handler(self, node_id, value, max_value, state, prompt_id, image=None):
+        try:
+            meta = {
+                "type": "progress",
+                "node_id": node_id,
+                "value": value,
+                "max": max_value,
+                "state": _state_name(state),
+                "prompt_id": prompt_id,
+                "ts": time.time(),
+                "has_image": image is not None,
+            }
+            img_bytes = None
+            if image is not None:
+                image_type, pil_image, _max_size = image
+                fmt = "PNG" if image_type == "PNG" else "JPEG"
+                buf = io.BytesIO()
+                if fmt == "JPEG":
+                    pil_image = pil_image.convert("RGB")
+                    pil_image.save(buf, format="JPEG", quality=85)
+                else:
+                    pil_image.save(buf, format="PNG")
+                img_bytes = buf.getvalue()
+                meta["mime"] = "image/jpeg" if fmt == "JPEG" else "image/png"
+            _schedule_broadcast(meta, img_bytes)
+        except Exception:
+            logging.exception("[claude-live-preview] update_handler failed")
+
+    def finish_handler(self, node_id, state, prompt_id):
+        try:
+            meta = {
+                "type": "finished",
+                "node_id": node_id,
+                "prompt_id": prompt_id,
+                "ts": time.time(),
+            }
+            _schedule_broadcast(meta, None)
+        except Exception:
+            logging.exception("[claude-live-preview] finish_handler failed")
+
+
+add_progress_handler(ClaudeLivePreviewHandler())
+
+
+@PromptServer.instance.routes.get("/claude_preview/ws")
+async def claude_preview_ws(request):
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    _preview_sockets.add(ws)
+    try:
+        await ws.send_str(json.dumps(_latest_status))
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.ERROR:
+                break
+            # Pure broadcast channel: client->server messages (pings, etc.)
+            # are intentionally ignored.
+    finally:
+        _preview_sockets.discard(ws)
+    return ws
+
+
+class ClaudeLivePreviewNode:
+    """
+    Drop anywhere in any workflow. Shows a live preview of whatever is
+    currently generating on this ComfyUI server, regardless of which
+    sampler node is actually running. Needs no inputs and does nothing
+    during graph execution -- all of its behavior is the on-canvas widget
+    (see web/claude_live_preview.js), driven by its own independent
+    connection to ws://<host>/claude_preview/ws.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "noop"
+    OUTPUT_NODE = True
+    CATEGORY = "utils/preview"
+
+    def noop(self):
+        return {}
+
+
+NODE_CLASS_MAPPINGS = {
+    "ClaudeLivePreview": ClaudeLivePreviewNode,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ClaudeLivePreview": "Claude Live Preview",
+}
+WEB_DIRECTORY = "web"
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
