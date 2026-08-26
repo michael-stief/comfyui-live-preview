@@ -132,7 +132,34 @@ class ClaudeLivePreviewHandler(ProgressHandler):
             logging.exception("[claude-live-preview] finish_handler failed")
 
 
-add_progress_handler(ClaudeLivePreviewHandler())
+# comfy_execution.progress.reset_progress_state() replaces the global
+# ProgressRegistry with a brand-new (handler-less) instance at the start of
+# EVERY prompt execution (see execution.py, PromptExecutor.execute_async):
+#   reset_progress_state(prompt_id, dynamic_prompt)
+#   add_progress_handler(WebUIProgressHandler(self.server))
+# ...so a handler registered once at import time is silently dropped the
+# moment the first prompt runs. Core works around this by re-adding its own
+# WebUIProgressHandler right after every reset; we do the same for ours by
+# wrapping execution.py's *own* module-level name (not just the
+# comfy_execution.progress one -- execution.py already did
+# `from comfy_execution.progress import reset_progress_state`, a separate
+# binding that patching the source module alone would not affect).
+_shared_handler = ClaudeLivePreviewHandler()
+add_progress_handler(_shared_handler)
+
+try:
+    import execution as _execution_module
+
+    _original_reset_progress_state = _execution_module.reset_progress_state
+
+    def _reset_progress_state_and_reattach(prompt_id, dynamic_prompt):
+        _original_reset_progress_state(prompt_id, dynamic_prompt)
+        add_progress_handler(_shared_handler)
+
+    _execution_module.reset_progress_state = _reset_progress_state_and_reattach
+except Exception:
+    logging.exception("[claude-live-preview] failed to hook execution.reset_progress_state; "
+                       "preview will only work for the very first prompt run")
 
 
 @PromptServer.instance.routes.get("/claude_preview/ws")
