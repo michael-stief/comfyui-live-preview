@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ComfyUI Live Preview</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0b0c; color: #ddd; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; height: 100%; }
+  #wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
+  #frame { max-width: 90vw; max-height: 80vh; background: #111; border: 1px solid #333; border-radius: 4px; }
+  #status { margin-top: 14px; font-size: 14px; color: #999; text-align: center; }
+  #status .conn { color: #6c6; }
+  #status .conn.down { color: #c66; }
+  #placeholder { color: #555; font-size: 14px; }
+  #bar { width: 300px; height: 2px; background: transparent; margin-top: 8px; }
+  #barFill { height: 2px; background: #ddd; width: 0%; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <img id="frame" style="display:none">
+  <div id="placeholder">waiting for a frame…</div>
+  <div id="status"><span class="conn down" id="connLabel">connecting…</span> &nbsp;·&nbsp; <span id="detail"></span></div>
+  <div id="bar"><div id="barFill"></div></div>
+</div>
+<script>
+(function () {
+  // Served directly from ComfyUI's own port (registered by this same
+  // custom node's __init__.py), so this is same-origin with the
+  // websocket -- required, since ComfyUI's default origin-only
+  // middleware (server.py, active unless --enable-cors-header is set)
+  // rejects cross-origin WebSocket upgrades to stop random sites from
+  // reaching a local ComfyUI instance. A page served from a different
+  // port (e.g. a separate php -S process) gets a 403 on the handshake.
+  const WS_PATH = "/claude_preview/ws";
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}${WS_PATH}`;
+
+  const img = document.getElementById("frame");
+  const placeholder = document.getElementById("placeholder");
+  const connLabel = document.getElementById("connLabel");
+  const detail = document.getElementById("detail");
+  const barFill = document.getElementById("barFill");
+
+  let pendingMeta = null;
+  let objUrl = null;
+  let etaKey = null, etaStartTime = 0, etaStartValue = 0;
+
+  function formatDuration(ms) {
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    return `${Math.floor(s / 60)}m ${s % 60}s`;
+  }
+
+  function setConn(text, up) {
+    connLabel.textContent = text;
+    connLabel.className = "conn" + (up ? "" : " down");
+  }
+
+  function connect() {
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      setConn("connect failed, retrying…", false);
+      setTimeout(connect, 2000);
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => setConn("connected", true);
+    ws.onclose = () => { setConn("disconnected, retrying…", false); setTimeout(connect, 2000); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        let meta;
+        try { meta = JSON.parse(ev.data); } catch (e) { return; }
+        if (meta.type === "idle") {
+          detail.textContent = "idle";
+          barFill.style.width = "0%";
+          etaKey = null;
+        } else if (meta.type === "finished") {
+          detail.textContent = `finished (node ${meta.node_id})`;
+          barFill.style.width = "0%";
+          etaKey = null;
+        } else if (meta.type === "progress") {
+          const key = `${meta.node_id}:${meta.max}`;
+          const now = Date.now();
+          let etaText = "";
+          if (key !== etaKey) {
+            etaKey = key;
+            etaStartTime = now;
+            etaStartValue = meta.value;
+          } else {
+            const doneSteps = meta.value - etaStartValue;
+            if (doneSteps > 0 && meta.value < meta.max) {
+              const perStep = (now - etaStartTime) / doneSteps;
+              etaText = ` — ETA ~${formatDuration(perStep * (meta.max - meta.value))}`;
+            }
+          }
+          detail.textContent = `node ${meta.node_id} — step ${meta.value}/${meta.max}${etaText}`;
+          barFill.style.width = meta.max > 0 ? `${Math.max(0, Math.min(1, meta.value / meta.max)) * 100}%` : "0%";
+          if (meta.has_image) pendingMeta = meta;
+        }
+      } else {
+        const meta = pendingMeta;
+        pendingMeta = null;
+        const mime = (meta && meta.mime) || "image/jpeg";
+        const blob = new Blob([ev.data], { type: mime });
+        const url2 = URL.createObjectURL(blob);
+        const prev = objUrl;
+        img.onload = () => { if (prev) URL.revokeObjectURL(prev); };
+        img.src = url2;
+        objUrl = url2;
+        img.style.display = "block";
+        placeholder.style.display = "none";
+      }
+    };
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>

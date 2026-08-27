@@ -34,6 +34,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import time
 
 import aiohttp
@@ -177,6 +178,19 @@ async def claude_preview_ws(request):
     finally:
         _preview_sockets.discard(ws)
     return ws
+
+
+_PAGE_PATH = os.path.join(os.path.dirname(__file__), "web_page", "index.html")
+
+
+@PromptServer.instance.routes.get("/claude_preview/")
+async def claude_preview_page(request):
+    # Served from ComfyUI's own port so it's same-origin with the ws route
+    # above -- a page served from a different port (e.g. a separate
+    # php -S process) gets 403'd on the WS handshake by ComfyUI's default
+    # origin-only middleware (server.py), which exists to stop random
+    # websites from reaching a local ComfyUI instance.
+    return web.FileResponse(_PAGE_PATH)
 
 
 class ClaudeLivePreviewNode:
