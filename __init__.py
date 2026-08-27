@@ -183,6 +183,7 @@ async def claude_preview_ws(request):
 _PAGE_PATH = os.path.join(os.path.dirname(__file__), "web_page", "index.html")
 
 
+@PromptServer.instance.routes.get("/claude_preview")
 @PromptServer.instance.routes.get("/claude_preview/")
 async def claude_preview_page(request):
     # Served from ComfyUI's own port so it's same-origin with the ws route
