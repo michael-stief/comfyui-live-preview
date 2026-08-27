@@ -6,7 +6,7 @@
 <style>
   html, body { margin: 0; padding: 0; background: #0b0b0c; color: #ddd; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; height: 100%; }
   #wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
-  #frame { max-width: 90vw; max-height: 80vh; background: #111; border: 1px solid #333; border-radius: 4px; }
+  #frame { max-width: 90vw; max-height: 80vh; background: #111; border: 1px solid #333; border-radius: 4px; opacity: 0.05; transition: opacity 0.12s ease; }
   #status { margin-top: 14px; font-size: 14px; color: #999; text-align: center; }
   #status .conn { color: #6c6; }
   #status .conn.down { color: #c66; }
@@ -44,6 +44,27 @@
   let pendingMeta = null;
   let objUrl = null;
   let etaKey = null, etaStartTime = 0, etaStartValue = 0;
+
+  const MIN_OPACITY = 0.05;
+  const MAX_OPACITY = 1.0;
+  const OPACITY_STEP = 0.03;
+  let opacity = MIN_OPACITY;
+
+  function applyOpacity() {
+    img.style.opacity = opacity;
+  }
+
+  window.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? OPACITY_STEP : -OPACITY_STEP;
+    opacity = Math.min(MAX_OPACITY, Math.max(MIN_OPACITY, opacity + delta));
+    applyOpacity();
+  }, { passive: false });
+
+  document.documentElement.addEventListener("mouseleave", () => {
+    opacity = MIN_OPACITY;
+    applyOpacity();
+  });
 
   function formatDuration(ms) {
     const s = Math.round(ms / 1000);
