@@ -31,7 +31,7 @@
   // rejects cross-origin WebSocket upgrades to stop random sites from
   // reaching a local ComfyUI instance. A page served from a different
   // port (e.g. a separate php -S process) gets a 403 on the handshake.
-  const WS_PATH = "/claude_preview/ws";
+  const WS_PATH = "/live_preview/ws";
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}${WS_PATH}`;
 

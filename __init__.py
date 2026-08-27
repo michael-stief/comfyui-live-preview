@@ -1,5 +1,5 @@
 """
-claude-live-preview
+comfyui-live-preview
 
 A ComfyUI extension that broadcasts live step-by-step generation previews to
 any number of connected WebSocket clients, regardless of which client_id (if
@@ -10,7 +10,7 @@ extension point ComfyUI's own CLI progress bar and WebUI handler use), so it
 sees every step of every job in-process -- no separate relay, no dependency
 on the per-client_id WebSocket routing that ComfyUI's built-in /ws uses.
 
-Exposes ws://<host>/claude_preview/ws as a pure broadcast channel: every
+Exposes ws://<host>/live_preview/ws as a pure broadcast channel: every
 connected socket gets every message, in connection order they arrive, no
 per-client filtering.
 
@@ -75,7 +75,7 @@ def _schedule_broadcast(meta, img_bytes):
     try:
         asyncio.run_coroutine_threadsafe(_broadcast(meta_json, img_bytes), loop)
     except Exception:
-        logging.exception("[claude-live-preview] failed to schedule broadcast")
+        logging.exception("[live-preview] failed to schedule broadcast")
 
 
 def _state_name(state):
@@ -88,9 +88,9 @@ def _state_name(state):
     return str(state)
 
 
-class ClaudeLivePreviewHandler(ProgressHandler):
+class LivePreviewHandler(ProgressHandler):
     def __init__(self):
-        super().__init__("claude_live_preview")
+        super().__init__("live_preview")
 
     def update_handler(self, node_id, value, max_value, state, prompt_id, image=None):
         try:
@@ -118,7 +118,7 @@ class ClaudeLivePreviewHandler(ProgressHandler):
                 meta["mime"] = "image/jpeg" if fmt == "JPEG" else "image/png"
             _schedule_broadcast(meta, img_bytes)
         except Exception:
-            logging.exception("[claude-live-preview] update_handler failed")
+            logging.exception("[live-preview] update_handler failed")
 
     def finish_handler(self, node_id, state, prompt_id):
         try:
@@ -130,7 +130,7 @@ class ClaudeLivePreviewHandler(ProgressHandler):
             }
             _schedule_broadcast(meta, None)
         except Exception:
-            logging.exception("[claude-live-preview] finish_handler failed")
+            logging.exception("[live-preview] finish_handler failed")
 
 
 # comfy_execution.progress.reset_progress_state() replaces the global
@@ -145,7 +145,7 @@ class ClaudeLivePreviewHandler(ProgressHandler):
 # comfy_execution.progress one -- execution.py already did
 # `from comfy_execution.progress import reset_progress_state`, a separate
 # binding that patching the source module alone would not affect).
-_shared_handler = ClaudeLivePreviewHandler()
+_shared_handler = LivePreviewHandler()
 add_progress_handler(_shared_handler)
 
 try:
@@ -159,12 +159,12 @@ try:
 
     _execution_module.reset_progress_state = _reset_progress_state_and_reattach
 except Exception:
-    logging.exception("[claude-live-preview] failed to hook execution.reset_progress_state; "
+    logging.exception("[live-preview] failed to hook execution.reset_progress_state; "
                        "preview will only work for the very first prompt run")
 
 
-@PromptServer.instance.routes.get("/claude_preview/ws")
-async def claude_preview_ws(request):
+@PromptServer.instance.routes.get("/live_preview/ws")
+async def live_preview_ws(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
     _preview_sockets.add(ws)
@@ -183,9 +183,9 @@ async def claude_preview_ws(request):
 _PAGE_PATH = os.path.join(os.path.dirname(__file__), "web_page", "index.html")
 
 
-@PromptServer.instance.routes.get("/claude_preview")
-@PromptServer.instance.routes.get("/claude_preview/")
-async def claude_preview_page(request):
+@PromptServer.instance.routes.get("/live_preview")
+@PromptServer.instance.routes.get("/live_preview/")
+async def live_preview_page(request):
     # Served from ComfyUI's own port so it's same-origin with the ws route
     # above -- a page served from a different port (e.g. a separate
     # php -S process) gets 403'd on the WS handshake by ComfyUI's default
@@ -194,14 +194,14 @@ async def claude_preview_page(request):
     return web.FileResponse(_PAGE_PATH)
 
 
-class ClaudeLivePreviewNode:
+class LivePreviewNode:
     """
     Drop anywhere in any workflow. Shows a live preview of whatever is
     currently generating on this ComfyUI server, regardless of which
     sampler node is actually running. Needs no inputs and does nothing
     during graph execution -- all of its behavior is the on-canvas widget
-    (see web/claude_live_preview.js), driven by its own independent
-    connection to ws://<host>/claude_preview/ws.
+    (see web/live_preview.js), driven by its own independent
+    connection to ws://<host>/live_preview/ws.
     """
 
     @classmethod
@@ -218,10 +218,10 @@ class ClaudeLivePreviewNode:
 
 
 NODE_CLASS_MAPPINGS = {
-    "ClaudeLivePreview": ClaudeLivePreviewNode,
+    "LivePreview": LivePreviewNode,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "ClaudeLivePreview": "Claude Live Preview",
+    "LivePreview": "Live Preview",
 }
 WEB_DIRECTORY = "web"
 

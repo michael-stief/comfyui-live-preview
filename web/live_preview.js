@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const WS_PATH = "/claude_preview/ws";
+const WS_PATH = "/live_preview/ws";
 
 function wsUrl() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -13,7 +13,7 @@ function formatDuration(ms) {
     return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
-class ClaudeLivePreviewConnection {
+class LivePreviewConnection {
     constructor() {
         this.img = null;
         this.hasFrame = false;
@@ -149,15 +149,15 @@ class ClaudeLivePreviewConnection {
 let sharedConn = null;
 function getSharedConnection() {
     if (!sharedConn) {
-        sharedConn = new ClaudeLivePreviewConnection();
+        sharedConn = new LivePreviewConnection();
     }
     return sharedConn;
 }
 
 app.registerExtension({
-    name: "claude.LivePreview",
+    name: "comfyui.LivePreview",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== "ClaudeLivePreview") {
+        if (nodeData.name !== "LivePreview") {
             return;
         }
 
@@ -172,7 +172,7 @@ app.registerExtension({
 
             const widget = {
                 type: "customCanvas",
-                name: "claude_live_preview",
+                name: "live_preview",
                 draw: (ctx, node, widgetWidth, widgetY) => {
                     const margin = 8;
                     const headerH = 24;
