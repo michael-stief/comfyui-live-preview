@@ -153,9 +153,15 @@ try:
 
     _original_reset_progress_state = _execution_module.reset_progress_state
 
-    def _reset_progress_state_and_reattach(prompt_id, dynamic_prompt):
-        _original_reset_progress_state(prompt_id, dynamic_prompt)
-        add_progress_handler(_shared_handler)
+    # *args/**kwargs: core's signature changes over time (it gained client_id
+    # in Dec 2026); a fixed signature here crashes ComfyUI's prompt worker.
+    def _reset_progress_state_and_reattach(*args, **kwargs):
+        _original_reset_progress_state(*args, **kwargs)
+        try:
+            add_progress_handler(_shared_handler)
+        except Exception:
+            logging.exception("[live-preview] failed to re-attach handler; "
+                              "no live preview for this prompt")
 
     _execution_module.reset_progress_state = _reset_progress_state_and_reattach
 except Exception:
