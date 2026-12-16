@@ -51,6 +51,27 @@ from comfy_execution.progress import ProgressHandler, add_progress_handler
 _preview_sockets = set()
 _latest_status = {"type": "idle"}
 
+try:
+    import psutil
+except Exception:      # psutil missing → messages simply carry no "mem"
+    psutil = None
+
+
+def _sysmem():
+    """Memory snapshot for the page's log (GiB, 1 decimal): this ComfyUI process (rss), truly
+    free RAM pages and swap used. Not "used/available": on macOS 27 psutil derives available
+    from "inactive" pages, which counted 87 GiB on a 64 GiB Mac (2026-12-16) → negative "used".
+    None if psutil is unavailable."""
+    if psutil is None:
+        return None
+    try:
+        g = 2 ** 30
+        return {"rss": round(psutil.Process().memory_info().rss / g, 1),
+                "free": round(psutil.virtual_memory().free / g, 1),
+                "swap": round(psutil.swap_memory().used / g, 1)}
+    except Exception:
+        return None
+
 
 def _get_loop():
     instance = PromptServer.instance
@@ -96,6 +117,7 @@ def broadcast_clip(meta, data):
     loop = _get_loop()
     if loop is None:
         return
+    meta = {**meta, "mem": _sysmem(), "bytes": len(data)}
     try:
         asyncio.run_coroutine_threadsafe(_broadcast(json.dumps(meta), data), loop)
     except Exception:
@@ -127,6 +149,7 @@ class LivePreviewHandler(ProgressHandler):
                 "prompt_id": prompt_id,
                 "ts": time.time(),
                 "has_image": image is not None,
+                "mem": _sysmem(),
             }
             img_bytes = None
             if image is not None:

@@ -28,6 +28,14 @@
   .tile .cap { padding: 3px 6px; color: var(--dim); font-size: 11px; display: flex; justify-content: space-between; }
   .tile.final .cap { color: var(--accent); }
   #empty { color: var(--dim); padding: 40px 0; text-align: center; }
+  #logpanel { position: fixed; z-index: 5; right: 14px; top: 46px; width: min(760px, calc(100vw - 28px)); height: 50vh;
+              display: flex; flex-direction: column; background: rgba(18,18,22,0.97); border: 1px solid #3a3a44;
+              border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,0.6); }
+  #logpanel[hidden] { display: none; }
+  #logpanel .lh { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  #logpanel .lh b { margin-right: auto; }
+  #loglines { flex: 1; overflow: auto; padding: 6px 10px; font: 11.5px/1.45 ui-monospace, Menlo, monospace; white-space: pre; }
+  #loglines .m { color: var(--dim); }
 </style>
 </head>
 <body>
@@ -36,8 +44,11 @@
   <div class="conn"><div class="dot" id="dot-lp"></div>previews</div>
   <div class="conn"><div class="dot" id="dot-cf"></div>results</div>
   <div id="count"></div>
+  <button id="logbtn" title="What came in, when, with memory at that moment">Log</button>
   <button id="clear" title="Delete everything stored in this browser">Clear</button>
 </header>
+<div id="logpanel" hidden><div class="lh"><b>Log</b><span class="m" id="logcount"></span><button id="logclose">Close</button></div>
+  <div id="loglines"></div></div>
 <main><div id="rows"></div><div id="empty">Nothing yet. Every sampling step of a video job appears here as a looping clip,
 image jobs as a live tile; finished results are added at the end of each row. Kept for 24 h.</div></main>
 <script>
@@ -151,17 +162,49 @@ function unshow(key) {
 }
 function count() { document.getElementById("count").textContent = `${rows.size} jobs · ${tiles.size} tiles`; }
 
+// ---------- log panel ----------
+const LOG = [];              // last 500 lines, also collected while the panel is closed
+let lastMem = null;          // newest memory snapshot from the node (ComfyUI RSS, free RAM, swap; GiB)
+const memText = (m) => m ? `   ComfyUI ${m.rss} GB · free ${m.free} GB · swap ${m.swap} GB` : "";
+const jobName = (pid) => (rows.get(pid) && rows.get(pid).label) || (pid || "?").slice(0, 8);
+function log(text, mem) {
+  if (mem) lastMem = mem;
+  const line = { t: new Date().toLocaleTimeString([], { hour12: false }), text, mem: memText(mem || lastMem) };
+  LOG.push(line);
+  if (LOG.length > 500) LOG.shift();
+  const panel = document.getElementById("logpanel");
+  if (!panel.hidden) appendLine(line, true);
+  document.getElementById("logcount").textContent = `${LOG.length} lines`;
+}
+function appendLine(line, scroll) {
+  const box = document.getElementById("loglines");
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  const div = document.createElement("div");
+  div.innerHTML = `${line.t}  ${line.text}<span class="m">${line.mem}</span>`;
+  box.append(div);
+  while (box.children.length > 500) box.firstChild.remove();
+  if (scroll && atEnd) box.scrollTop = box.scrollHeight;
+}
+document.getElementById("logbtn").onclick = () => {
+  const panel = document.getElementById("logpanel"), box = document.getElementById("loglines");
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) { box.innerHTML = ""; LOG.forEach((l) => appendLine(l, false)); box.scrollTop = box.scrollHeight; }
+};
+document.getElementById("logclose").onclick = () => { document.getElementById("logpanel").hidden = true; };
+
 // ---------- incoming ----------
 async function onClip(meta, blob) {
   videoJobs.add(meta.prompt_id);
   const rec = { key: `${meta.prompt_id}:clip:${meta.step}`, pid: meta.prompt_id, kind: "clip", step: meta.step,
                 total: meta.total, label: meta.label, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
   show(rec);
+  log(`${meta.label}  clip step ${meta.step}/${meta.total ?? "?"} (${Math.round((meta.bytes || blob.size) / 1024)} KB)`, meta.mem);
   await dbAdd(rec);
   const pk = `${meta.prompt_id}:preview`;                      // video job: drop its single-image preview tile
   if (tiles.has(pk)) { unshow(pk); dbDel(pk); }
 }
 async function onPreviewImage(meta, blob) {
+  log(`${jobName(meta.prompt_id)}  ${videoJobs.has(meta.prompt_id) ? "strip" : "image"} preview step ${meta.value}/${meta.max}`, meta.mem);
   if (!meta.prompt_id || videoJobs.has(meta.prompt_id)) return;
   const rec = { key: `${meta.prompt_id}:preview`, pid: meta.prompt_id, kind: "preview", step: meta.value, total: meta.max,
                 label: null, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
@@ -177,6 +220,7 @@ async function onExecuted(data) {
     const rec = { key: `${pid}:final:${f.subfolder}/${f.filename}`, pid, kind, step: null, total: null,
                   label: labelFromFile(f.subfolder, f.filename), ts: Date.now(), url };
     show(rec);
+    log(`${rec.label}  saved ${kind}: ${f.filename}`);
     await dbAdd(rec);
     if (kind === "image" && tiles.has(`${pid}:preview`)) { unshow(`${pid}:preview`); dbDel(`${pid}:preview`); }
   }
@@ -188,11 +232,12 @@ function connectPreviews() {
   const ws = new WebSocket(wsBase + "/live_preview/ws");
   ws.binaryType = "blob";
   let pending = null, first = true;
-  ws.onopen = () => document.getElementById("dot-lp").classList.add("on");
-  ws.onclose = () => { document.getElementById("dot-lp").classList.remove("on"); setTimeout(connectPreviews, 2000); };
+  ws.onopen = () => { document.getElementById("dot-lp").classList.add("on"); log("previews channel connected"); };
+  ws.onclose = () => { document.getElementById("dot-lp").classList.remove("on"); log("previews channel lost, retrying"); setTimeout(connectPreviews, 2000); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") {
       const meta = JSON.parse(ev.data);
+      if (meta.mem) lastMem = meta.mem;                        // every message carries a fresh memory snapshot
       const replay = first; first = false;                     // the node replays its last status as text only
       pending = !replay && ((meta.type === "clip") || (meta.type === "progress" && meta.has_image)) ? meta : null;
       return;
@@ -205,8 +250,8 @@ function connectPreviews() {
 }
 function connectComfy() {
   const ws = new WebSocket(wsBase + "/ws?clientId=archive-" + Math.random().toString(36).slice(2));
-  ws.onopen = () => document.getElementById("dot-cf").classList.add("on");
-  ws.onclose = () => { document.getElementById("dot-cf").classList.remove("on"); setTimeout(connectComfy, 2000); };
+  ws.onopen = () => { document.getElementById("dot-cf").classList.add("on"); log("results channel connected"); };
+  ws.onclose = () => { document.getElementById("dot-cf").classList.remove("on"); log("results channel lost, retrying"); setTimeout(connectComfy, 2000); };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") return;                   // its binary previews are covered by /live_preview/ws
     const msg = JSON.parse(ev.data);
