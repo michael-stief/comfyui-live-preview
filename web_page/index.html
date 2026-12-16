@@ -2,144 +2,241 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ComfyUI Live Preview</title>
+<title>Live preview archive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  html, body { margin: 0; padding: 0; background: #0b0b0c; color: #ddd; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; height: 100%; }
-  #wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
-  #frame { max-width: 90vw; max-height: 80vh; background: #111; border: 1px solid #333; border-radius: 4px; opacity: 0.05; transition: opacity 0.12s ease; }
-  #status { margin-top: 14px; font-size: 14px; color: #999; text-align: center; }
-  #status .conn { color: #6c6; }
-  #status .conn.down { color: #c66; }
-  #placeholder { color: #555; font-size: 14px; }
-  #bar { width: 300px; height: 2px; background: transparent; margin-top: 8px; }
-  #barFill { height: 2px; background: #ddd; width: 0%; }
+  :root { --tile: 200px; --bg: #0d0d0f; --panel: #17171b; --line: #2a2a30; --text: #d8d8dc; --dim: #8a8a94; --accent: #7aa2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; gap: 14px; align-items: center; padding: 8px 14px;
+           background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  .conn { display: flex; gap: 6px; align-items: center; color: var(--dim); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #c44; }
+  .dot.on { background: #3c6; }
+  #count { color: var(--dim); margin-left: auto; }
+  button { background: #2a2a32; color: var(--text); border: 1px solid #3a3a44; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #34343e; }
+  main { padding: 10px 14px 40px; }
+  .row { border-bottom: 1px solid var(--line); padding: 10px 0; }
+  .row h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+  .row h2 span { color: var(--dim); font-weight: 400; margin-left: 8px; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tile { width: var(--tile); background: #111; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+  .tile.final { border-color: var(--accent); }
+  .tile video, .tile img { display: block; width: 100%; height: auto; cursor: zoom-in; }
+  .tile .cap { padding: 3px 6px; color: var(--dim); font-size: 11px; display: flex; justify-content: space-between; }
+  .tile.final .cap { color: var(--accent); }
+  #empty { color: var(--dim); padding: 40px 0; text-align: center; }
 </style>
 </head>
 <body>
-<div id="wrap">
-  <img id="frame" style="display:none">
-  <div id="placeholder">waiting for a frame…</div>
-  <div id="status"><span class="conn down" id="connLabel">connecting…</span> &nbsp;·&nbsp; <span id="detail"></span></div>
-  <div id="bar"><div id="barFill"></div></div>
-</div>
+<header>
+  <h1>Live preview archive</h1>
+  <div class="conn"><div class="dot" id="dot-lp"></div>previews</div>
+  <div class="conn"><div class="dot" id="dot-cf"></div>results</div>
+  <div id="count"></div>
+  <button id="clear" title="Delete everything stored in this browser">Clear</button>
+</header>
+<main><div id="rows"></div><div id="empty">Nothing yet. Every sampling step of a video job appears here as a looping clip,
+image jobs as a live tile; finished results are added at the end of each row. Kept for 24 h.</div></main>
 <script>
-(function () {
-  // Served directly from ComfyUI's own port (registered by this same
-  // custom node's __init__.py), so this is same-origin with the
-  // websocket -- required, since ComfyUI's default origin-only
-  // middleware (server.py, active unless --enable-cors-header is set)
-  // rejects cross-origin WebSocket upgrades to stop random sites from
-  // reaching a local ComfyUI instance. A page served from a different
-  // port (e.g. a separate php -S process) gets a 403 on the handshake.
-  const WS_PATH = "/live_preview/ws";
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${location.host}${WS_PATH}`;
+// Archive of live previews (Michael 2026-12-16): one row per job (newest on top), one looping tile per sampling step
+// (MP4 clips from the VideoStripPreview pack via /live_preview/ws "clip" messages), image jobs as a tile updated in place,
+// the real saved image/video (ComfyUI /ws "executed" → /view) added at the end of the row. Stored in IndexedDB, 24 h TTL.
+// Double-click a tile = open it full size in a new tab; right-click = the browser's own menu (e.g. "Open video in new tab").
+"use strict";
+const TTL = 24 * 3600 * 1000;
+const STORE = "tiles";
+const VIDEO_EXT = /\.(mp4|webm|mov|mkv)$/i;
+const rows = new Map();      // prompt_id → {el, title, tiles, first, label}
+const tiles = new Map();     // key → {el, url, rec}
+const videoJobs = new Set(); // prompt_ids that delivered clips (their strip previews are not shown)
+let db;
 
-  const img = document.getElementById("frame");
-  const placeholder = document.getElementById("placeholder");
-  const connLabel = document.getElementById("connLabel");
-  const detail = document.getElementById("detail");
-  const barFill = document.getElementById("barFill");
-
-  let pendingMeta = null;
-  let objUrl = null;
-  let etaKey = null, etaStartTime = 0, etaStartValue = 0;
-
-  const MIN_OPACITY = 0.05;
-  const MAX_OPACITY = 1.0;
-  const OPACITY_STEP = 0.03;
-  let opacity = MIN_OPACITY;
-
-  function applyOpacity() {
-    img.style.opacity = opacity;
-  }
-
-  window.addEventListener("wheel", (e) => {
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? OPACITY_STEP : -OPACITY_STEP;
-    opacity = Math.min(MAX_OPACITY, Math.max(MIN_OPACITY, opacity + delta));
-    applyOpacity();
-  }, { passive: false });
-
-  document.documentElement.addEventListener("mouseleave", () => {
-    opacity = MIN_OPACITY;
-    applyOpacity();
+// ---------- IndexedDB ----------
+function openDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("live_preview_archive", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: "key" });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
   });
+}
+function tx(mode, fn) {
+  return new Promise((res, rej) => {
+    const t = db.transaction(STORE, mode), s = t.objectStore(STORE), out = fn(s);
+    t.oncomplete = () => res(out && out.result);
+    t.onerror = (e) => { e.preventDefault(); rej(t.error); };   // e.g. add() of an existing key (other tab stored it)
+  });
+}
+const dbAll = () => tx("readonly", (s) => s.getAll());
+const dbPut = (rec) => tx("readwrite", (s) => s.put(rec));
+const dbAdd = (rec) => tx("readwrite", (s) => s.add(rec)).catch(() => {});
+const dbDel = (key) => tx("readwrite", (s) => s.delete(key));
+const dbClear = () => tx("readwrite", (s) => s.clear());
 
-  function formatDuration(ms) {
-    const s = Math.round(ms / 1000);
-    if (s < 60) return `${s}s`;
-    return `${Math.floor(s / 60)}m ${s % 60}s`;
+// ---------- labels ----------
+function labelFromFile(subfolder, filename) {             // claude_sorted/296_name + 0001_x_00001_.mp4 → 296/0001
+  const run = (subfolder || "").split("/").pop().split("_")[0];
+  const file = (filename || "").split("_")[0];
+  return run && /^\d+$/.test(run) ? `${run}/${file}` : filename;
+}
+const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+// ---------- rendering ----------
+function row(pid, ts, label) {
+  let r = rows.get(pid);
+  if (!r) {
+    const el = document.createElement("section");
+    el.className = "row";
+    el.innerHTML = "<h2></h2><div class='tiles'></div>";
+    r = { el, title: el.querySelector("h2"), tiles: el.querySelector(".tiles"), first: ts, label: null };
+    rows.set(pid, r);
+    const box = document.getElementById("rows");                // newest job on top
+    const after = [...rows.values()].filter((o) => o !== r && o.first > ts).sort((a, b) => a.first - b.first)[0];  // closest newer row
+    after ? after.el.after(el) : box.prepend(el);
   }
-
-  function setConn(text, up) {
-    connLabel.textContent = text;
-    connLabel.className = "conn" + (up ? "" : " down");
+  if (label && !r.label) r.label = label;
+  r.first = Math.min(r.first, ts);
+  r.title.innerHTML = `${r.label || pid.slice(0, 8)}<span>${time(r.first)}</span>`;
+  document.getElementById("empty").style.display = rows.size ? "none" : "";
+  return r;
+}
+function order(rec) { return rec.kind === "clip" ? rec.step : rec.kind === "preview" ? 900 : 1000; }
+function caption(rec) {
+  if (rec.kind === "clip") return [`step ${rec.step}/${rec.total ?? "?"}`, time(rec.ts)];
+  if (rec.kind === "preview") return [`preview ${rec.step}/${rec.total ?? "?"}`, time(rec.ts)];
+  return [rec.kind === "video" ? "final video (click = sound)" : "final image", time(rec.ts)];
+}
+function show(rec) {
+  const r = row(rec.pid, rec.ts, rec.label);
+  let t = tiles.get(rec.key);
+  const src = rec.blob ? URL.createObjectURL(rec.blob) : rec.url;
+  const isVideo = rec.kind === "clip" || rec.kind === "video";
+  if (t) {                                                     // update in place (live image preview)
+    const media = t.el.querySelector(isVideo ? "video" : "img");
+    if (t.url && t.url.startsWith("blob:")) URL.revokeObjectURL(t.url);
+    media.src = src;
+    t.url = src; t.rec = rec;
+  } else {
+    const el = document.createElement("div");
+    el.className = "tile" + (rec.kind === "video" || rec.kind === "image" ? " final" : "");
+    el.dataset.order = order(rec);
+    const media = document.createElement(isVideo ? "video" : "img");
+    if (isVideo) Object.assign(media, { muted: true, loop: true, autoplay: true, playsInline: true });
+    media.src = src;
+    media.addEventListener("dblclick", () => window.open(t.url, "_blank"));
+    if (rec.kind === "video") media.addEventListener("click", () => { media.muted = !media.muted; });
+    el.append(media, Object.assign(document.createElement("div"), { className: "cap" }));
+    const before = [...r.tiles.children].find((c) => Number(c.dataset.order) > order(rec));
+    before ? before.before(el) : r.tiles.append(el);
+    t = { el, url: src, rec };
+    tiles.set(rec.key, t);
   }
+  const [a, b] = caption(rec);
+  t.el.querySelector(".cap").innerHTML = `<span>${a}</span><span>${b}</span>`;
+  count();
+}
+function unshow(key) {
+  const t = tiles.get(key);
+  if (!t) return;
+  if (t.url && t.url.startsWith("blob:")) URL.revokeObjectURL(t.url);
+  t.el.remove();
+  tiles.delete(key);
+  const r = rows.get(t.rec.pid);
+  if (r && !r.tiles.children.length) { r.el.remove(); rows.delete(t.rec.pid); }
+  document.getElementById("empty").style.display = rows.size ? "none" : "";
+  count();
+}
+function count() { document.getElementById("count").textContent = `${rows.size} jobs · ${tiles.size} tiles`; }
 
-  function connect() {
-    let ws;
-    try {
-      ws = new WebSocket(url);
-    } catch (e) {
-      setConn("connect failed, retrying…", false);
-      setTimeout(connect, 2000);
+// ---------- incoming ----------
+async function onClip(meta, blob) {
+  videoJobs.add(meta.prompt_id);
+  const rec = { key: `${meta.prompt_id}:clip:${meta.step}`, pid: meta.prompt_id, kind: "clip", step: meta.step,
+                total: meta.total, label: meta.label, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
+  show(rec);
+  await dbAdd(rec);
+  const pk = `${meta.prompt_id}:preview`;                      // video job: drop its single-image preview tile
+  if (tiles.has(pk)) { unshow(pk); dbDel(pk); }
+}
+async function onPreviewImage(meta, blob) {
+  if (!meta.prompt_id || videoJobs.has(meta.prompt_id)) return;
+  const rec = { key: `${meta.prompt_id}:preview`, pid: meta.prompt_id, kind: "preview", step: meta.value, total: meta.max,
+                label: null, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
+  show(rec);
+  await dbPut(rec);                                            // one record per job, overwritten each step
+}
+async function onExecuted(data) {
+  const pid = data.prompt_id;
+  for (const f of (data.output && data.output.images) || []) {
+    if (f.type !== "output") continue;                         // only really saved files
+    const kind = VIDEO_EXT.test(f.filename) ? "video" : "image";
+    const url = `/view?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder || "")}&type=output`;
+    const rec = { key: `${pid}:final:${f.subfolder}/${f.filename}`, pid, kind, step: null, total: null,
+                  label: labelFromFile(f.subfolder, f.filename), ts: Date.now(), url };
+    show(rec);
+    await dbAdd(rec);
+    if (kind === "image" && tiles.has(`${pid}:preview`)) { unshow(`${pid}:preview`); dbDel(`${pid}:preview`); }
+  }
+}
+
+// ---------- sockets ----------
+const wsBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+function connectPreviews() {
+  const ws = new WebSocket(wsBase + "/live_preview/ws");
+  ws.binaryType = "blob";
+  let pending = null, first = true;
+  ws.onopen = () => document.getElementById("dot-lp").classList.add("on");
+  ws.onclose = () => { document.getElementById("dot-lp").classList.remove("on"); setTimeout(connectPreviews, 2000); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      const meta = JSON.parse(ev.data);
+      const replay = first; first = false;                     // the node replays its last status as text only
+      pending = !replay && ((meta.type === "clip") || (meta.type === "progress" && meta.has_image)) ? meta : null;
       return;
     }
-    ws.binaryType = "arraybuffer";
+    const meta = pending; pending = null;
+    if (!meta) return;
+    if (meta.type === "clip") onClip(meta, new Blob([ev.data], { type: meta.mime || "video/mp4" }));
+    else onPreviewImage(meta, new Blob([ev.data], { type: meta.mime || "image/jpeg" }));
+  };
+}
+function connectComfy() {
+  const ws = new WebSocket(wsBase + "/ws?clientId=archive-" + Math.random().toString(36).slice(2));
+  ws.onopen = () => document.getElementById("dot-cf").classList.add("on");
+  ws.onclose = () => { document.getElementById("dot-cf").classList.remove("on"); setTimeout(connectComfy, 2000); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== "string") return;                   // its binary previews are covered by /live_preview/ws
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "executed" && msg.data) onExecuted(msg.data);
+  };
+}
 
-    ws.onopen = () => setConn("connected", true);
-    ws.onclose = () => { setConn("disconnected, retrying…", false); setTimeout(connect, 2000); };
-    ws.onerror = () => { try { ws.close(); } catch (e) {} };
-
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === "string") {
-        let meta;
-        try { meta = JSON.parse(ev.data); } catch (e) { return; }
-        if (meta.type === "idle") {
-          detail.textContent = "idle";
-          barFill.style.width = "0%";
-          etaKey = null;
-        } else if (meta.type === "finished") {
-          detail.textContent = `finished (node ${meta.node_id})`;
-          barFill.style.width = "0%";
-          etaKey = null;
-        } else if (meta.type === "progress") {
-          const key = `${meta.node_id}:${meta.max}`;
-          const now = Date.now();
-          let etaText = "";
-          if (key !== etaKey) {
-            etaKey = key;
-            etaStartTime = now;
-            etaStartValue = meta.value;
-          } else {
-            const doneSteps = meta.value - etaStartValue;
-            if (doneSteps > 0 && meta.value < meta.max) {
-              const perStep = (now - etaStartTime) / doneSteps;
-              etaText = ` — ETA ~${formatDuration(perStep * (meta.max - meta.value))}`;
-            }
-          }
-          detail.textContent = `node ${meta.node_id} — step ${meta.value}/${meta.max}${etaText}`;
-          barFill.style.width = meta.max > 0 ? `${Math.max(0, Math.min(1, meta.value / meta.max)) * 100}%` : "0%";
-          if (meta.has_image) pendingMeta = meta;
-        }
-      } else {
-        const meta = pendingMeta;
-        pendingMeta = null;
-        const mime = (meta && meta.mime) || "image/jpeg";
-        const blob = new Blob([ev.data], { type: mime });
-        const url2 = URL.createObjectURL(blob);
-        const prev = objUrl;
-        img.onload = () => { if (prev) URL.revokeObjectURL(prev); };
-        img.src = url2;
-        objUrl = url2;
-        img.style.display = "block";
-        placeholder.style.display = "none";
-      }
-    };
+// ---------- expiry, clear, start ----------
+async function expire() {
+  const cut = Date.now() - TTL;
+  for (const [key, t] of [...tiles]) if (t.rec.ts < cut) { unshow(key); await dbDel(key); }
+  for (const rec of await dbAll()) if (rec.ts < cut) await dbDel(rec.key);
+}
+document.getElementById("clear").onclick = async () => {
+  if (!confirm("Delete all stored previews in this browser?")) return;
+  for (const key of [...tiles.keys()]) unshow(key);
+  await dbClear();
+};
+(async () => {
+  db = await openDB();
+  const cut = Date.now() - TTL;
+  const recs = (await dbAll()).sort((a, b) => a.ts - b.ts);
+  for (const rec of recs) {
+    if (rec.ts < cut) { await dbDel(rec.key); continue; }
+    if (rec.kind === "clip") videoJobs.add(rec.pid);
+    show(rec);
   }
-
-  connect();
+  setInterval(expire, 10 * 60 * 1000);
+  connectPreviews();
+  connectComfy();
 })();
 </script>
 </body>
