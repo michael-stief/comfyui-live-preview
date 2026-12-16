@@ -26,6 +26,11 @@ the raw image bytes described by that JSON's "mime" field):
 
   {"type": "finished", "node_id": ..., "prompt_id": ..., "ts": ...}
 
+  {"type": "clip", "prompt_id": ..., "label": ..., "step": ..., "total": ...,
+   "fps": ..., "ts": ..., "mime": "video/mp4"}   -> followed by one binary
+                                      frame (the whole video at that sampling
+                                      step, sent by broadcast_clip())
+
   {"type": "idle"}                -> sent to a newly-connected client when
                                       nothing has happened yet this server run
 """
@@ -76,6 +81,25 @@ def _schedule_broadcast(meta, img_bytes):
         asyncio.run_coroutine_threadsafe(_broadcast(meta_json, img_bytes), loop)
     except Exception:
         logging.exception("[live-preview] failed to schedule broadcast")
+
+
+def broadcast_clip(meta, data):
+    """Send one preview CLIP (e.g. a short in-memory MP4 of the whole video at the
+    current sampling step) to every connected page: JSON text frame + one binary
+    frame, same wire format as image previews. Used by the VideoStripPreview pack.
+    Does NOT update _latest_status: that one is replayed to newly connecting pages
+    as a text frame only, and a clip header without its bytes would stall them.
+
+      {"type": "clip", "prompt_id", "label", "step", "total", "fps", "ts",
+       "mime": "video/mp4"}          -> followed by one binary frame (the MP4)
+    """
+    loop = _get_loop()
+    if loop is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_broadcast(json.dumps(meta), data), loop)
+    except Exception:
+        logging.exception("[live-preview] failed to schedule clip broadcast")
 
 
 def _state_name(state):
