@@ -381,6 +381,7 @@ document.getElementById("clear").onclick = async () => {
     show(rec);
   }
   setInterval(expire, 10 * 60 * 1000);
+  setInterval(backfill, 30 * 1000);                            // safety net if a job_done was missed (e.g. during a restart)
   connectPreviews();
   connectComfy();
 })();
