@@ -111,6 +111,26 @@ function labelFromFile(subfolder, filename) {             // claude_sorted/296_n
 }
 const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });  // 24 h, always
 
+// ---------- synced playback (Michael 2026-12-16): all tile videos restart together at 0 so steps/jobs compare side
+// by side. No native loop: one shared cycle = the longest clip; shorter ones hold their last frame; a new video waits
+// paused at 0 and joins at the next shared start. ----------
+const SYNC = new Set();
+let cycleTimer = null;
+function syncAdd(v) {
+  v.loop = false; v.autoplay = false;
+  SYNC.add(v);
+  if (!cycleTimer) cycleTimer = setTimeout(cycle, 0);
+}
+function cycle() {
+  let len = 0;
+  for (const v of [...SYNC]) {
+    if (!v.isConnected) { SYNC.delete(v); continue; }
+    if (isFinite(v.duration)) len = Math.max(len, v.duration);
+    try { v.currentTime = 0; v.play().catch(() => {}); } catch (e) { /* not loaded yet: joins next cycle */ }
+  }
+  cycleTimer = SYNC.size ? setTimeout(cycle, Math.max(1, len) * 1000 + 150) : null;   // +150 ms: every clip reaches its end
+}
+
 // ---------- rendering ----------
 function row(pid, ts, label) {
   let r = rows.get(pid);
@@ -151,7 +171,7 @@ function show(rec) {
     el.className = "tile" + (rec.kind === "video" || rec.kind === "image" ? " final" : "");
     el.dataset.order = order(rec);
     const media = document.createElement(isVideo ? "video" : "img");
-    if (isVideo) Object.assign(media, { muted: true, loop: true, autoplay: true, playsInline: true });
+    if (isVideo) { Object.assign(media, { muted: true, playsInline: true, preload: "auto" }); syncAdd(media); }
     media.src = src;
     media.addEventListener("dblclick", () => window.open(t.url, "_blank"));
     media.addEventListener("click", () => openViewer("pinned", t.rec.key));          // big view of this tile
@@ -168,6 +188,8 @@ function show(rec) {
 function unshow(key) {
   const t = tiles.get(key);
   if (!t) return;
+  const v = t.el.querySelector("video");
+  if (v) SYNC.delete(v);
   if (t.url && t.url.startsWith("blob:")) URL.revokeObjectURL(t.url);
   t.el.remove();
   tiles.delete(key);
