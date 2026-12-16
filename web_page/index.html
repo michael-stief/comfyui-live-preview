@@ -36,6 +36,16 @@
   #logpanel .lh b { margin-right: auto; }
   #loglines { flex: 1; overflow: auto; padding: 6px 10px; font: 11.5px/1.45 ui-monospace, Menlo, monospace; white-space: pre; }
   #loglines .m { color: var(--dim); }
+  #viewer { position: fixed; z-index: 6; inset: 0; display: flex; align-items: center; justify-content: center;
+            background: rgba(0,0,0,0.78); }
+  #viewer[hidden] { display: none; }
+  #viewer .box { display: flex; flex-direction: column; max-width: 94vw; max-height: 92vh; background: #111;
+                 border: 1px solid #3a3a44; border-radius: 6px; overflow: hidden; }
+  #viewer .vh { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  #viewer .vh b { margin-right: auto; }
+  #viewer .vh .live { color: #3c6; }
+  #viewer .media { display: flex; align-items: center; justify-content: center; min-width: 320px; min-height: 200px; }
+  #viewer .media img, #viewer .media video { display: block; max-width: 94vw; max-height: calc(92vh - 40px); }
 </style>
 </head>
 <body>
@@ -44,9 +54,12 @@
   <div class="conn"><div class="dot" id="dot-lp"></div>previews</div>
   <div class="conn"><div class="dot" id="dot-cf"></div>results</div>
   <div id="count"></div>
+  <button id="livebtn" title="Big overlay that always shows whatever came in last">Live</button>
   <button id="logbtn" title="What came in, when, with memory at that moment">Log</button>
   <button id="clear" title="Delete everything stored in this browser">Clear</button>
 </header>
+<div id="viewer" hidden><div class="box"><div class="vh"><b id="vtitle"></b><button id="vlive">Follow live</button>
+  <button id="vclose">Close</button></div><div class="media" id="vmedia"></div></div></div>
 <div id="logpanel" hidden><div class="lh"><b>Log</b><span class="m" id="logcount"></span><button id="logclose">Close</button></div>
   <div id="loglines"></div></div>
 <main><div id="rows"></div><div id="empty">Nothing yet. Every sampling step of a video job appears here as a looping clip,
@@ -118,7 +131,7 @@ function order(rec) { return rec.kind === "clip" ? rec.step : rec.kind === "prev
 function caption(rec) {
   if (rec.kind === "clip") return [`step ${rec.step}/${rec.total ?? "?"}`, time(rec.ts)];
   if (rec.kind === "preview") return [`preview ${rec.step}/${rec.total ?? "?"}`, time(rec.ts)];
-  return [rec.kind === "video" ? "final video (click = sound)" : "final image", time(rec.ts)];
+  return [rec.kind === "video" ? "final video" : "final image", time(rec.ts)];
 }
 function show(rec) {
   const r = row(rec.pid, rec.ts, rec.label);
@@ -138,7 +151,7 @@ function show(rec) {
     if (isVideo) Object.assign(media, { muted: true, loop: true, autoplay: true, playsInline: true });
     media.src = src;
     media.addEventListener("dblclick", () => window.open(t.url, "_blank"));
-    if (rec.kind === "video") media.addEventListener("click", () => { media.muted = !media.muted; });
+    media.addEventListener("click", () => openViewer("pinned", t.rec.key));          // big view of this tile
     el.append(media, Object.assign(document.createElement("div"), { className: "cap" }));
     const before = [...r.tiles.children].find((c) => Number(c.dataset.order) > order(rec));
     before ? before.before(el) : r.tiles.append(el);
@@ -192,12 +205,49 @@ document.getElementById("logbtn").onclick = () => {
 };
 document.getElementById("logclose").onclick = () => { document.getElementById("logpanel").hidden = true; };
 
+// ---------- big viewer ("Live" button = always the newest; click on a tile = that tile) ----------
+let viewerMode = "live", viewerKey = null, lastKey = null;
+const viewerOpen = () => !document.getElementById("viewer").hidden;
+function view(key) {
+  const t = tiles.get(key), box = document.getElementById("vmedia");
+  if (!t) { box.innerHTML = "<div style='padding:40px;color:#888'>waiting for the next preview…</div>"; return; }
+  const rec = t.rec, isVideo = rec.kind === "clip" || rec.kind === "video", cur = box.firstElementChild;
+  if (viewerKey === key && cur && cur.tagName === "IMG" && !isVideo) cur.src = t.url;   // live image preview: swap only
+  else {
+    box.innerHTML = "";
+    const m = document.createElement(isVideo ? "video" : "img");
+    if (isVideo) Object.assign(m, { loop: true, autoplay: true, controls: true, playsInline: true,
+                                    muted: viewerMode === "live" || rec.kind === "clip" });   // live/step clips silent
+    m.src = t.url;
+    box.append(m);
+  }
+  viewerKey = key;
+  const what = rec.kind === "clip" ? `step ${rec.step}/${rec.total ?? "?"}` : rec.kind === "preview"
+             ? `preview ${rec.step}/${rec.total ?? "?"}` : `final ${rec.kind}`;
+  document.getElementById("vtitle").innerHTML =
+    (viewerMode === "live" ? "<span class='live'>● LIVE</span>  " : "") + `${rec.label || jobName(rec.pid)} · ${what}`;
+  document.getElementById("vlive").style.display = viewerMode === "live" ? "none" : "";
+}
+function openViewer(mode, key) {
+  viewerMode = mode;
+  document.getElementById("viewer").hidden = false;
+  view(mode === "live" ? lastKey : key);
+}
+function closeViewer() { document.getElementById("viewer").hidden = true; document.getElementById("vmedia").innerHTML = ""; viewerKey = null; }
+function liveUpdate(key) { lastKey = key; if (viewerOpen() && viewerMode === "live") view(key); }
+document.getElementById("livebtn").onclick = () => openViewer("live");
+document.getElementById("vlive").onclick = () => openViewer("live");
+document.getElementById("vclose").onclick = closeViewer;
+document.getElementById("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer") closeViewer(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && viewerOpen()) closeViewer(); });
+
 // ---------- incoming ----------
 async function onClip(meta, blob) {
   videoJobs.add(meta.prompt_id);
   const rec = { key: `${meta.prompt_id}:clip:${meta.step}`, pid: meta.prompt_id, kind: "clip", step: meta.step,
                 total: meta.total, label: meta.label, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
   show(rec);
+  liveUpdate(rec.key);
   log(`${meta.label}  clip step ${meta.step}/${meta.total ?? "?"} (${Math.round((meta.bytes || blob.size) / 1024)} KB)`, meta.mem);
   await dbAdd(rec);
   const pk = `${meta.prompt_id}:preview`;                      // video job: drop its single-image preview tile
@@ -209,6 +259,7 @@ async function onPreviewImage(meta, blob) {
   const rec = { key: `${meta.prompt_id}:preview`, pid: meta.prompt_id, kind: "preview", step: meta.value, total: meta.max,
                 label: null, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
   show(rec);
+  liveUpdate(rec.key);
   await dbPut(rec);                                            // one record per job, overwritten each step
 }
 async function onExecuted(data) {
@@ -220,9 +271,23 @@ async function onExecuted(data) {
     const rec = { key: `${pid}:final:${f.subfolder}/${f.filename}`, pid, kind, step: null, total: null,
                   label: labelFromFile(f.subfolder, f.filename), ts: Date.now(), url };
     show(rec);
+    liveUpdate(rec.key);
     log(`${rec.label}  saved ${kind}: ${f.filename}`);
     await dbAdd(rec);
     if (kind === "image" && tiles.has(`${pid}:preview`)) { unshow(`${pid}:preview`); dbDel(`${pid}:preview`); }
+  }
+}
+
+// Backfill: "executed" only reaches pages that are open when a job finishes → on load / reconnect ask ComfyUI's
+// /history (kept in memory until ComfyUI restarts) for every job that still has no final tile.
+async function backfill() {
+  for (const pid of [...rows.keys()]) {
+    if ([...tiles.values()].some((t) => t.rec.pid === pid && (t.rec.kind === "image" || t.rec.kind === "video"))) continue;
+    try {
+      const h = await (await fetch(`/history/${encodeURIComponent(pid)}`)).json();
+      const outputs = (h[pid] && h[pid].outputs) || {};
+      for (const [node, output] of Object.entries(outputs)) await onExecuted({ prompt_id: pid, node, output });
+    } catch (e) { /* job unknown to ComfyUI (restarted since) → keep the previews */ }
   }
 }
 
@@ -250,7 +315,7 @@ function connectPreviews() {
 }
 function connectComfy() {
   const ws = new WebSocket(wsBase + "/ws?clientId=archive-" + Math.random().toString(36).slice(2));
-  ws.onopen = () => { document.getElementById("dot-cf").classList.add("on"); log("results channel connected"); };
+  ws.onopen = () => { document.getElementById("dot-cf").classList.add("on"); log("results channel connected"); backfill(); };
   ws.onclose = () => { document.getElementById("dot-cf").classList.remove("on"); log("results channel lost, retrying"); setTimeout(connectComfy, 2000); };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") return;                   // its binary previews are covered by /live_preview/ws
