@@ -109,7 +109,7 @@ function labelFromFile(subfolder, filename) {             // claude_sorted/296_n
   const file = (filename || "").split("_")[0];
   return run && /^\d+$/.test(run) ? `${run}/${file}` : filename;
 }
-const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });  // 24 h, always
 
 // ---------- rendering ----------
 function row(pid, ts, label) {
@@ -185,7 +185,7 @@ const memText = (m) => m ? `   ComfyUI ${m.rss} GB · free ${m.free} GB · swap 
 const jobName = (pid) => (rows.get(pid) && rows.get(pid).label) || (pid || "?").slice(0, 8);
 function log(text, mem) {
   if (mem) lastMem = mem;
-  const line = { t: new Date().toLocaleTimeString([], { hour12: false }), text, mem: memText(mem || lastMem) };
+  const line = { t: new Date().toLocaleTimeString([], { hourCycle: "h23" }), text, mem: memText(mem || lastMem) };
   LOG.push(line);
   if (LOG.length > 500) LOG.shift();
   const panel = document.getElementById("logpanel");
