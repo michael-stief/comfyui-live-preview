@@ -148,6 +148,10 @@ def _label(prompt_id):
         item = next((v for v in q.currently_running.values() if v[1] == prompt_id), None) \
             or (q.history.get(prompt_id) or {}).get("prompt")
         for node in (item[2] if item else {}).values():
+            title = (node.get("_meta") or {}).get("title", "")
+            if isinstance(title, str) and title.startswith("label:"):      # e.g. scout jobs without a save node
+                _labels[prompt_id] = title[6:].strip()
+                return _labels[prompt_id]
             prefix = (node.get("inputs") or {}).get("filename_prefix")
             if node.get("class_type") in ("SaveVideo", "SaveImage") and isinstance(prefix, str):
                 parts = prefix.split("/")
