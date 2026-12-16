@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 
 import aiohttp
 from aiohttp import web
@@ -114,14 +115,54 @@ def broadcast_clip(meta, data):
       {"type": "clip", "prompt_id", "label", "step", "total", "fps", "ts",
        "mime": "video/mp4"}          -> followed by one binary frame (the MP4)
     """
+    _send_only({**meta, "mem": _sysmem(), "bytes": len(data)}, data)
+    _log_event(meta.get("prompt_id"), f"clip step {meta.get('step')}/{meta.get('total')} ({len(data) // 1024} KB)")
+
+
+def _send_only(meta, data=None):
+    """Broadcast without touching _latest_status (clips, log lines)."""
     loop = _get_loop()
     if loop is None:
         return
-    meta = {**meta, "mem": _sysmem(), "bytes": len(data)}
     try:
         asyncio.run_coroutine_threadsafe(_broadcast(json.dumps(meta), data), loop)
     except Exception:
-        logging.exception("[live-preview] failed to schedule clip broadcast")
+        logging.exception("[live-preview] failed to schedule broadcast")
+
+
+# Server-side log (Michael 2026-12-16): the page only displays it, so it survives page refreshes (not ComfyUI
+# restarts: in memory). Every new page gets {"type": "log_history", "entries": [...]} right after connecting;
+# new entries go out as {"type": "log", "entry": {ts, job, text, mem}}.
+_log = deque(maxlen=500)
+_labels = {}
+
+
+def _label(prompt_id):
+    """'296/0001' from the job's SaveVideo/SaveImage filename_prefix (claude_sorted/296_name/0001_name), else id[:8]."""
+    if not prompt_id:
+        return None
+    if prompt_id in _labels:
+        return _labels[prompt_id]
+    try:
+        q = PromptServer.instance.prompt_queue
+        item = next((v for v in q.currently_running.values() if v[1] == prompt_id), None) \
+            or (q.history.get(prompt_id) or {}).get("prompt")
+        for node in (item[2] if item else {}).values():
+            prefix = (node.get("inputs") or {}).get("filename_prefix")
+            if node.get("class_type") in ("SaveVideo", "SaveImage") and isinstance(prefix, str):
+                parts = prefix.split("/")
+                if len(parts) >= 2 and parts[-2].split("_")[0].isdigit():
+                    _labels[prompt_id] = f"{parts[-2].split('_')[0]}/{parts[-1].split('_')[0]}"
+                    return _labels[prompt_id]
+    except Exception:
+        pass
+    return prompt_id[:8]
+
+
+def _log_event(prompt_id, text):
+    entry = {"ts": time.time(), "job": _label(prompt_id), "text": text, "mem": _sysmem()}
+    _log.append(entry)
+    _send_only({"type": "log", "entry": entry})
 
 
 def _state_name(state):
@@ -142,6 +183,7 @@ _timing = {"prompt": None, "started": None, "node": None, "node_started": None,
 
 def _job_started(prompt_id):
     _timing.update(prompt=prompt_id, started=time.time(), node=None, last_value=None, step_s=[])
+    _log_event(prompt_id, "job started")
 
 
 def _eta(prompt_id, node_id, value, max_value):
@@ -194,6 +236,7 @@ class LivePreviewHandler(ProgressHandler):
                     pil_image.save(buf, format="PNG")
                 img_bytes = buf.getvalue()
                 meta["mime"] = "image/jpeg" if fmt == "JPEG" else "image/png"
+                _log_event(prompt_id, f"preview step {value}/{max_value}")
             _schedule_broadcast(meta, img_bytes)
         except Exception:
             logging.exception("[live-preview] update_handler failed")
@@ -262,6 +305,9 @@ try:
             outputs = {node: {"images": out.get("images", [])} for node, out in (entry.get("outputs") or {}).items()
                        if isinstance(out, dict) and out.get("images")}
             _timing.update(prompt=None, started=None, node=None)
+            files = [img.get("filename") for out in outputs.values() for img in out["images"] if isinstance(img, dict)]
+            status = (entry.get("status") or {}).get("status_str") or "done"
+            _log_event(prompt_id, f"job {status} · saved {', '.join(files) if files else 'nothing'}")
             _schedule_broadcast({"type": "job_done", "prompt_id": prompt_id,
                                  "status": (entry.get("status") or {}).get("status_str"),
                                  "outputs": outputs, "ts": time.time(), "mem": _sysmem()}, None)
@@ -282,6 +328,7 @@ async def live_preview_ws(request):
     _preview_sockets.add(ws)
     try:
         await ws.send_str(json.dumps(_latest_status))
+        await ws.send_str(json.dumps({"type": "log_history", "entries": list(_log)}))
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.ERROR:
                 break

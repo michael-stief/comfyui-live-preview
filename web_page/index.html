@@ -179,32 +179,48 @@ function unshow(key) {
 function count() { document.getElementById("count").textContent = `${rows.size} jobs · ${tiles.size} tiles`; }
 
 // ---------- log panel ----------
-const LOG = [];              // last 500 lines, also collected while the panel is closed
+// The node keeps the log (last 500 entries {ts, job, text, mem}) and sends it as "log_history" when a page connects,
+// then each new entry as "log" → it survives page refreshes. Only connection events are page-local (local: true).
+const LOG = [];
 let lastMem = null;          // newest memory snapshot from the node (ComfyUI RSS, free RAM, swap; GiB)
 const memText = (m) => m ? `   ComfyUI ${m.rss} GB · free ${m.free} GB · swap ${m.swap} GB` : "";
 const jobName = (pid) => (rows.get(pid) && rows.get(pid).label) || (pid || "?").slice(0, 8);
-function log(text, mem) {
-  if (mem) lastMem = mem;
-  const line = { t: new Date().toLocaleTimeString([], { hourCycle: "h23" }), text, mem: memText(mem || lastMem) };
-  LOG.push(line);
+const lineHtml = (e) => `${new Date(e.ts * 1000).toLocaleTimeString([], { hourCycle: "h23" })}  ${e.job ? e.job + "  " : ""}`
+                      + `${e.text}<span class="m">${memText(e.mem)}</span>`;
+function addEntry(e) {
+  if (e.mem) lastMem = e.mem;
+  LOG.push(e);
   if (LOG.length > 500) LOG.shift();
-  const panel = document.getElementById("logpanel");
-  if (!panel.hidden) appendLine(line, true);
+  if (!document.getElementById("logpanel").hidden) appendLine(e, true);
   document.getElementById("logcount").textContent = `${LOG.length} lines`;
 }
-function appendLine(line, scroll) {
+function setHistory(entries) {                                 // from the node on (re)connect; keep page-local lines
+  const local = LOG.filter((e) => e.local);
+  LOG.length = 0;
+  LOG.push(...[...entries, ...local].sort((a, b) => a.ts - b.ts).slice(-500));
+  if (!document.getElementById("logpanel").hidden) renderLog();
+  document.getElementById("logcount").textContent = `${LOG.length} lines`;
+}
+const log = (text) => addEntry({ ts: Date.now() / 1000, job: null, text, mem: null, local: true });
+function appendLine(e, scroll) {
   const box = document.getElementById("loglines");
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
   const div = document.createElement("div");
-  div.innerHTML = `${line.t}  ${line.text}<span class="m">${line.mem}</span>`;
+  div.innerHTML = lineHtml(e);
   box.append(div);
   while (box.children.length > 500) box.firstChild.remove();
   if (scroll && atEnd) box.scrollTop = box.scrollHeight;
 }
+function renderLog() {
+  const box = document.getElementById("loglines");
+  box.innerHTML = "";
+  LOG.forEach((e) => appendLine(e, false));
+  box.scrollTop = box.scrollHeight;
+}
 document.getElementById("logbtn").onclick = () => {
-  const panel = document.getElementById("logpanel"), box = document.getElementById("loglines");
+  const panel = document.getElementById("logpanel");
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) { box.innerHTML = ""; LOG.forEach((l) => appendLine(l, false)); box.scrollTop = box.scrollHeight; }
+  if (!panel.hidden) renderLog();
 };
 document.getElementById("logclose").onclick = () => { document.getElementById("logpanel").hidden = true; };
 
@@ -270,13 +286,11 @@ async function onClip(meta, blob) {
                 total: meta.total, label: meta.label, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
   show(rec);
   liveUpdate(rec.key);
-  log(`${meta.label}  clip step ${meta.step}/${meta.total ?? "?"} (${Math.round((meta.bytes || blob.size) / 1024)} KB)`, meta.mem);
   await dbAdd(rec);
   const pk = `${meta.prompt_id}:preview`;                      // video job: drop its single-image preview tile
   if (tiles.has(pk)) { unshow(pk); dbDel(pk); }
 }
 async function onPreviewImage(meta, blob) {
-  log(`${jobName(meta.prompt_id)}  ${videoJobs.has(meta.prompt_id) ? "strip" : "image"} preview step ${meta.value}/${meta.max}`, meta.mem);
   if (!meta.prompt_id || videoJobs.has(meta.prompt_id)) return;
   const rec = { key: `${meta.prompt_id}:preview`, pid: meta.prompt_id, kind: "preview", step: meta.value, total: meta.max,
                 label: null, ts: (meta.ts || Date.now() / 1000) * 1000, blob };
@@ -294,7 +308,6 @@ async function onExecuted(data) {
                   label: labelFromFile(f.subfolder, f.filename), ts: Date.now(), url };
     show(rec);
     liveUpdate(rec.key);
-    log(`${rec.label}  saved ${kind}: ${f.filename}`);
     await dbAdd(rec);
     if (kind === "image" && tiles.has(`${pid}:preview`)) { unshow(`${pid}:preview`); dbDel(`${pid}:preview`); }
   }
@@ -304,7 +317,6 @@ async function onExecuted(data) {
 async function onJobDone(meta) {
   if (eta && eta.pid === meta.prompt_id) eta = null;
   if (meta.mem) lastMem = meta.mem;
-  log(`${jobName(meta.prompt_id)}  job ${meta.status || "done"}`, meta.mem);
   for (const [node, output] of Object.entries(meta.outputs || {})) await onExecuted({ prompt_id: meta.prompt_id, node, output });
 }
 
@@ -335,6 +347,8 @@ function connectPreviews() {
       if (meta.mem) lastMem = meta.mem;                        // every message carries a fresh memory snapshot
       if (meta.type === "progress") setEta(meta);              // also from the replay → ETA right after opening
       if (meta.type === "job_done") onJobDone(meta);           // the node announces every job end + its saved files
+      if (meta.type === "log_history") { setHistory(meta.entries || []); return; }   // the node's log, on (re)connect
+      if (meta.type === "log") { addEntry(meta.entry); return; }
       const replay = first; first = false;                     // the node replays its last status as text only
       pending = !replay && ((meta.type === "clip") || (meta.type === "progress" && meta.has_image)) ? meta : null;
       return;
@@ -353,10 +367,7 @@ function connectComfy() {
     if (typeof ev.data !== "string") return;                   // its binary previews are covered by /live_preview/ws
     const msg = JSON.parse(ev.data);
     if (msg.type === "executed" && msg.data) onExecuted(msg.data);
-    if (["execution_success", "execution_error", "execution_interrupted"].includes(msg.type)) {
-      log(`${jobName(msg.data && msg.data.prompt_id)}  job ${msg.type.replace("execution_", "")}`);
-      eta = null;
-    }
+    if (["execution_success", "execution_error", "execution_interrupted"].includes(msg.type)) eta = null;
   };
 }
 
