@@ -246,6 +246,30 @@ try:
                               "no live preview for this prompt")
 
     _execution_module.reset_progress_state = _reset_progress_state_and_reattach
+
+    # Job end + saved files for every job. ComfyUI only sends "executed"/"execution_success" over /ws when the job
+    # was submitted WITH a client_id (execution.py: `if server.client_id is not None`, add_message broadcast=False),
+    # so API-queued jobs never announce their results. PromptQueue.task_done runs at the end of every job with the
+    # outputs → broadcast {"type": "job_done", prompt_id, status, outputs: {node: {"images": [...]}}, ts}.
+    _original_task_done = _execution_module.PromptQueue.task_done
+
+    def _task_done_and_announce(self, item_id, *args, **kwargs):
+        running = self.currently_running.get(item_id)
+        result = _original_task_done(self, item_id, *args, **kwargs)
+        try:
+            prompt_id = running[1] if running is not None else None
+            entry = self.history.get(prompt_id) or {}
+            outputs = {node: {"images": out.get("images", [])} for node, out in (entry.get("outputs") or {}).items()
+                       if isinstance(out, dict) and out.get("images")}
+            _timing.update(prompt=None, started=None, node=None)
+            _schedule_broadcast({"type": "job_done", "prompt_id": prompt_id,
+                                 "status": (entry.get("status") or {}).get("status_str"),
+                                 "outputs": outputs, "ts": time.time(), "mem": _sysmem()}, None)
+        except Exception:
+            logging.exception("[live-preview] job_done announcement failed")
+        return result
+
+    _execution_module.PromptQueue.task_done = _task_done_and_announce
 except Exception:
     logging.exception("[live-preview] failed to hook execution.reset_progress_state; "
                        "preview will only work for the very first prompt run")

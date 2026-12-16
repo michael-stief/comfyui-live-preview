@@ -300,6 +300,14 @@ async function onExecuted(data) {
   }
 }
 
+// Job end from the node (ComfyUI itself announces results only for jobs submitted with a client_id, API jobs have none)
+async function onJobDone(meta) {
+  if (eta && eta.pid === meta.prompt_id) eta = null;
+  if (meta.mem) lastMem = meta.mem;
+  log(`${jobName(meta.prompt_id)}  job ${meta.status || "done"}`, meta.mem);
+  for (const [node, output] of Object.entries(meta.outputs || {})) await onExecuted({ prompt_id: meta.prompt_id, node, output });
+}
+
 // Backfill: "executed" only reaches pages that are open when a job finishes → on load / reconnect ask ComfyUI's
 // /history (kept in memory until ComfyUI restarts) for every job that still has no final tile.
 async function backfill() {
@@ -326,6 +334,7 @@ function connectPreviews() {
       const meta = JSON.parse(ev.data);
       if (meta.mem) lastMem = meta.mem;                        // every message carries a fresh memory snapshot
       if (meta.type === "progress") setEta(meta);              // also from the replay → ETA right after opening
+      if (meta.type === "job_done") onJobDone(meta);           // the node announces every job end + its saved files
       const replay = first; first = false;                     // the node replays its last status as text only
       pending = !replay && ((meta.type === "clip") || (meta.type === "progress" && meta.has_image)) ? meta : null;
       return;
