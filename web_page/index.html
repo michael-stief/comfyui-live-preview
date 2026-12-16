@@ -15,6 +15,8 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #c44; }
   .dot.on { background: #3c6; }
   #count { color: var(--dim); margin-left: auto; }
+  #eta { margin-left: 10px; font-variant-numeric: tabular-nums; }
+  #eta .d { color: var(--dim); }
   button { background: #2a2a32; color: var(--text); border: 1px solid #3a3a44; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
   button:hover { background: #34343e; }
   main { padding: 10px 14px 40px; }
@@ -53,12 +55,13 @@
   <h1>Live preview archive</h1>
   <div class="conn"><div class="dot" id="dot-lp"></div>previews</div>
   <div class="conn"><div class="dot" id="dot-cf"></div>results</div>
+  <div id="eta" title="Step time = average of the measured steps; 'left' = sampling only (model loading and decoding come on top)"></div>
   <div id="count"></div>
   <button id="livebtn" title="Big overlay that always shows whatever came in last">Live</button>
   <button id="logbtn" title="What came in, when, with memory at that moment">Log</button>
   <button id="clear" title="Delete everything stored in this browser">Clear</button>
 </header>
-<div id="viewer" hidden><div class="box"><div class="vh"><b id="vtitle"></b><button id="vlive">Follow live</button>
+<div id="viewer" hidden><div class="box"><div class="vh"><b id="vtitle"></b><span id="veta" class="m"></span><button id="vlive">Follow live</button>
   <button id="vclose">Close</button></div><div class="media" id="vmedia"></div></div></div>
 <div id="logpanel" hidden><div class="lh"><b>Log</b><span class="m" id="logcount"></span><button id="logclose">Close</button></div>
   <div id="loglines"></div></div>
@@ -205,6 +208,25 @@ document.getElementById("logbtn").onclick = () => {
 };
 document.getElementById("logclose").onclick = () => { document.getElementById("logpanel").hidden = true; };
 
+// ---------- ETA (computed by the node; a page opened mid-job gets it from the replayed last status) ----------
+let eta = null;              // {pid, value, max, recv (ms), job: {started, node_started, sec_per_step, eta_s}}
+const dur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+                     return (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(x).padStart(2, "0")}`; };
+function etaText() {
+  if (!eta || !eta.job || !eta.job.started) return "<span class='d'>idle</span>";
+  const j = eta.job, now = Date.now(), since = (now - eta.recv) / 1000;
+  const parts = [`${jobName(eta.pid)}`, `step ${eta.value}/${eta.max}`];
+  if (j.sec_per_step != null) parts.push(`${dur(j.sec_per_step)}/step`, `~${dur(j.eta_s - since)} left`);
+  else parts.push("measuring…");
+  parts.push(`<span class='d'>running ${dur(now / 1000 - j.started)}</span>`);
+  return parts.join(" · ");
+}
+function setEta(meta) { if (meta.job) eta = { pid: meta.prompt_id, value: meta.value, max: meta.max, recv: Date.now(), job: meta.job }; }
+setInterval(() => {
+  document.getElementById("eta").innerHTML = etaText();
+  if (viewerOpen()) document.getElementById("veta").innerHTML = etaText();
+}, 1000);
+
 // ---------- big viewer ("Live" button = always the newest; click on a tile = that tile) ----------
 let viewerMode = "live", viewerKey = null, lastKey = null;
 const viewerOpen = () => !document.getElementById("viewer").hidden;
@@ -303,6 +325,7 @@ function connectPreviews() {
     if (typeof ev.data === "string") {
       const meta = JSON.parse(ev.data);
       if (meta.mem) lastMem = meta.mem;                        // every message carries a fresh memory snapshot
+      if (meta.type === "progress") setEta(meta);              // also from the replay → ETA right after opening
       const replay = first; first = false;                     // the node replays its last status as text only
       pending = !replay && ((meta.type === "clip") || (meta.type === "progress" && meta.has_image)) ? meta : null;
       return;
@@ -321,6 +344,10 @@ function connectComfy() {
     if (typeof ev.data !== "string") return;                   // its binary previews are covered by /live_preview/ws
     const msg = JSON.parse(ev.data);
     if (msg.type === "executed" && msg.data) onExecuted(msg.data);
+    if (["execution_success", "execution_error", "execution_interrupted"].includes(msg.type)) {
+      log(`${jobName(msg.data && msg.data.prompt_id)}  job ${msg.type.replace("execution_", "")}`);
+      eta = null;
+    }
   };
 }
 

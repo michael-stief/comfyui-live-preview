@@ -134,6 +134,36 @@ def _state_name(state):
     return str(state)
 
 
+# ETA bookkeeping (server side, so a page opened mid-job still gets it via the _latest_status replay).
+# Job start = ComfyUI's reset_progress_state() call at the start of every prompt (hooked below), i.e. before model loading.
+_timing = {"prompt": None, "started": None, "node": None, "node_started": None,
+           "last_value": None, "last_t": None, "step_s": []}
+
+
+def _job_started(prompt_id):
+    _timing.update(prompt=prompt_id, started=time.time(), node=None, last_value=None, step_s=[])
+
+
+def _eta(prompt_id, node_id, value, max_value):
+    """{started, node_started, sec_per_step, eta_s} for the running sampler (or None values early on).
+    sec_per_step = mean of the measured steps after the first one (the first includes warm-up)."""
+    now = time.time()
+    t = _timing
+    if prompt_id != t["prompt"]:                     # page/handler saw no job start (e.g. ComfyUI just started)
+        _job_started(prompt_id)
+    if node_id != t["node"] or t["last_value"] is None or value is None or value < t["last_value"]:
+        t.update(node=node_id, node_started=now, last_value=value, last_t=now, step_s=[])
+    elif value > t["last_value"]:
+        t["step_s"].append((now - t["last_t"]) / (value - t["last_value"]))
+        t.update(last_value=value, last_t=now)
+    steps = t["step_s"][1:] or t["step_s"]
+    sps = sum(steps) / len(steps) if steps else None
+    left = (max_value - value) * sps if sps is not None and max_value and value is not None else None
+    return {"started": t["started"], "node_started": t["node_started"],
+            "sec_per_step": round(sps, 2) if sps is not None else None,
+            "eta_s": round(left, 1) if left is not None else None}
+
+
 class LivePreviewHandler(ProgressHandler):
     def __init__(self):
         super().__init__("live_preview")
@@ -150,6 +180,7 @@ class LivePreviewHandler(ProgressHandler):
                 "ts": time.time(),
                 "has_image": image is not None,
                 "mem": _sysmem(),
+                "job": _eta(prompt_id, node_id, value, max_value),
             }
             img_bytes = None
             if image is not None:
@@ -204,6 +235,10 @@ try:
     # in Dec 2026); a fixed signature here crashes ComfyUI's prompt worker.
     def _reset_progress_state_and_reattach(*args, **kwargs):
         _original_reset_progress_state(*args, **kwargs)
+        try:                                           # job start for the ETA (prompt_id is the first argument)
+            _job_started(kwargs.get("prompt_id", args[0] if args else None))
+        except Exception:
+            pass
         try:
             add_progress_handler(_shared_handler)
         except Exception:
